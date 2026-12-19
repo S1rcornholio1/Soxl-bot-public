@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local SOXL research inputs and outputs
+.codex/
+__pycache__/
+*.zip
+.env*
+*.pem
+*.key
+
+*.csv
+results.txt
+*.bundle
