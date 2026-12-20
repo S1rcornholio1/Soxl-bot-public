@@ -1,8 +1,28 @@
-"""Independent checks of CPT card 4 and the recovery example. No external data."""
+"""Independent checks of the supplied math and local file integrity."""
 import hashlib
+import os
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction as F
 from pathlib import Path
 import cpt
+from replay import BARS, verify_bars
+
+ROOT = Path(__file__).resolve().parent
+FILES = ('audit.py', 'cpt.py', 'replay.py', 'sensitivity.py', 'test_cpt.py', 'test_replay.py')
+
+
+def verify_snapshot():
+    """Check all source files and any explicitly pinned local snapshot."""
+    manifest = (ROOT / 'hashes.txt').read_text(encoding='ascii').splitlines()
+    digests = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in FILES}
+    for name, digest in digests.items():
+        if manifest.count(f'{digest}  {name}') != 1:
+            raise RuntimeError(f'{name} missing, duplicated or changed against hashes.txt')
+    if len(manifest) != len(FILES):
+        raise RuntimeError('unexpected entry in hashes.txt')
+    if 'SOXL_BARS_SHA256' in os.environ:
+        digests[BARS.name] = verify_bars(BARS.read_bytes())
+    return digests
 
 # Card 4. Each row gives the execution followed by the card's post-fill state
 # and next buy and sell orders. The five-row illustration freezes target size.
@@ -54,7 +74,7 @@ def ledger_test():
         account.close_day()
         check(f'{i} shares', account.shares, shares)
         check(f'{i} reserve', account.cash, cash, 2)
-        check(f'{i} health', account.health*100, health, 2)
+        check(f'{i} health', F(account.health)*100, health, 2)
         check(f'{i} E', account.equilibrium, equilibrium, 2)
         orders = account.start_day(50, 4, tick='0.01')
         for side, qty, price in [('buy', bq, bp), ('sell', sq, sp)]:
@@ -65,10 +85,13 @@ def ledger_test():
 
 def stress_test():
     account = cpt.Account(baseline=10000, shares=200, cash=10000)
-    price = 50
+    price = Decimal(50)
     for step, expected_price, qty, n, reserve, income in stress_reference():
         side = 'buy' if qty > 0 else 'sell'
-        order = account.start_day(price, price*8/100)[side]
+        # Preserve the full 8% input independently of the engine's context.
+        with localcontext(Context(prec=40)):
+            atr = price * Decimal('0.08')
+        order = account.start_day(price, atr)[side]
         price = order.limit
         check(f'{step} price', price, expected_price)
         check(f'{step} size', order.qty, abs(qty))
@@ -82,11 +105,11 @@ def stress_test():
             check(f'{step} below {threshold}', int(account.cash < threshold), int(step in (14, 17)))
         if step == 30:
             check('slide price', price, '15.12', 2)
-            check('slide value', account.cash + price*account.shares, 9469, 0)
+            check('slide value', F(account.cash) + F(price)*F(account.shares), 9469, 0)
             check('slide reserve', account.cash, 773, 0)
             check('slide E', account.equilibrium, '17.39', 2)
-            check('slide average cost', (20000-account.cash)/account.shares, '33.44', 2)
-            check('last buy', order.qty*price, 91, 0)
+            check('slide average cost', (20000-F(account.cash))/F(account.shares), '33.44', 2)
+            check('last buy', F(order.qty)*F(price), 91, 0)
         if step == 41:
             check('no early income', account.income, 0)
         if step == 42:
@@ -94,11 +117,12 @@ def stress_test():
             check('restart income', account.income, '97.28', 2)
 
 if __name__ == '__main__':
-    source = Path(cpt.__file__)
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    before = verify_snapshot()
     ledger_test()
     stress_test()
-    if digest != hashlib.sha256(source.read_bytes()).hexdigest():
-        raise RuntimeError('Engine changed mid-audit')
-    print('PASS: five ledger rows, 30 buys, 12 recovery sells.')
-    print('cpt.py SHA-256', digest)
+    if before != verify_snapshot():
+        raise RuntimeError('Snapshot changed mid-audit')
+    print('PASS: source checksums, five ledger rows, 30 buys, 12 recovery sells.')
+    if BARS.name in before:
+        print('PASS: local bars.csv checksum.')
+    print('cpt.py SHA-256', before['cpt.py'])
