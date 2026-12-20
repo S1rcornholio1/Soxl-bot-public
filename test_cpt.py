@@ -1,5 +1,7 @@
 import unittest
-from decimal import Decimal as D
+from decimal import Decimal as D, Inexact, ROUND_DOWN, localcontext
+from fractions import Fraction
+import audit
 from cpt import Account, ATR14, Order
 
 
@@ -70,6 +72,121 @@ class Strategy(unittest.TestCase):
         self.assertRaises(ValueError, Account, multiplier=.8)
         self.assertRaises(ValueError, Account, shares=0)
         self.assertRaises(ValueError, Account, cash="NaN")
+
+    def test_exact_size_boundaries(self):
+        # Rounding ATR / price before multiplying can lose a full quantity step.
+        for b, n, price, atr, side, expected in [
+            (60, 40, '7.5', 1, 'sell', '2'),
+            (69, 31, 75, 1, 'buy', '2'),
+            (6, 2, 15, 2, 'sell', '0.1'),
+            (84, 12, 84, 1, 'buy', '0.1'),
+        ]:
+            with self.subTest(baseline=b, side=side):
+                order = Account(b, n, b).start_day(price, atr, '.01')[side]
+                self.assertEqual(order.qty, D(expected))
+        # Do not bump a genuinely sub-threshold size up to the next lot.
+        self.assertEqual(Account(60, 40, 60).start_day('7.50001', 1, '.01')['sell'].qty, 1)
+
+    def test_recurring_limits_do_not_lose_lots(self):
+        # B/N repeats. The exact target divides the exact limit evenly.
+        for b, n, price, atr, side, expected in [
+            (50, 30, '18.75', '.5', 'buy', '1'),
+            (50, 30, '18.75', '2', 'sell', '1'),
+            (50, 3, '187.5', '5', 'buy', '.1'),
+            (20, 3, '75', '8', 'sell', '.1'),
+        ]:
+            with self.subTest(shares=n, side=side):
+                a = Account(b, n, b)
+                order = a.start_day(price, atr)[side]
+                self.assertEqual(order.qty, D(expected))
+                a.fill(side, order.limit)
+        self.assertNotIn('buy', Account(50, 30, 50).start_day('18.750001', '.5'))
+
+    def test_tick_rounding_uses_exact_equilibrium(self):
+        # One share count places the limit at 25.505, the other just below.
+        for n, expected in [('2', '25.51'), ('2.0000000000000000000000000001', '25.50')]:
+            orders = Account(50, n, 50).start_day(25, '1.01', '.01')
+            self.assertEqual(orders['sell'].limit, D(expected))
+
+    def test_partial_fill_is_independent_of_callers_precision(self):
+        with localcontext() as ctx:
+            ctx.clear_flags()
+            ctx.prec, ctx.rounding = 6, ROUND_DOWN
+            ctx.traps[Inexact] = True
+            a = Account(50, 2, 50)
+            orders = a.start_day(25, 2, '.01')
+            self.assertEqual(orders['sell'].qty, D('.076923'))
+            self.assertEqual(a.fill('sell', 26, '.000001'), D('.000013'))
+            self.assertEqual((a.shares, a.cash), (D('1.999999'), D('50.000013')))
+            a.fill('sell', 26)
+            self.assertEqual(a.shares, D('1.923077'))
+            self.assertEqual((ctx.prec, ctx.rounding, ctx.traps[Inexact]), (6, ROUND_DOWN, True))
+            self.assertFalse(ctx.flags[Inexact])
+
+    def test_independent_examples_with_foreign_precision(self):
+        with localcontext() as ctx:
+            ctx.prec, ctx.rounding = 6, ROUND_DOWN
+            ctx.traps[Inexact] = True
+            audit.ledger_test()
+            audit.stress_test()
+
+    def test_just_below_recovery_threshold_does_not_pay(self):
+        cash = D('4999.9999999999999999999999998')
+        a = Account(cash=cash)
+        self.assertEqual(a.cash, cash)
+        a.configure(deposit='1e-25')
+        self.assertEqual(a.cash, D('4999.9999999999999999999999999'))
+        a.start_day(50, 4)
+        self.assertEqual(a.fill('sell', 52), 0)
+
+    def test_split_after_growth_keeps_every_share_digit(self):
+        initial = D(10000) / D('16.52')
+        a = Account(shares=initial)
+        order = a.start_day(10, 6, '.01')['buy']
+        a.fill('buy', 4)
+        a.close_day()
+        a.split(2)
+        self.assertEqual(Fraction(a.shares), 2 * (Fraction(initial) + Fraction(order.qty)))
+
+    def test_fractional_proceeds_stay_in_cash_or_income(self):
+        a = Account(50, 3, '27.91')
+        px = a.start_day(20, 5)['sell'].limit
+        initial = Fraction(a.cash)
+        for i in range(1, 21):
+            a.fill('sell', px, '.000001')
+            self.assertEqual(Fraction(a.cash) + Fraction(a.income),
+                             initial + i * Fraction(px) / 1_000_000)
+
+    def test_no_overlapping_limits_after_tick_rounding(self):
+        account = Account(50, 2, 50)
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            account.start_day(25, '.001', '.01')
+        self.assertRaises(ValueError, account.fill, 'buy', 25)
+        orders = account.start_day(25, 2, '.01')
+        self.assertLess(orders['buy'].limit, orders['sell'].limit)
+
+    def test_invalid_fill_cannot_create_income_or_change_remaining_size(self):
+        account = Account()
+        account.start_day(50, 4)
+        for side, price in [('sell', 52), ('buy', 42)]:
+            for qty in ('1e-35', '0.12345678901234567890123456789'):
+                with self.subTest(side=side, qty=qty), self.assertRaises(ValueError):
+                    account.fill(side, price, qty)
+        self.assertEqual((account.cash, account.shares, account.income), (10000, 200, 0))
+        self.assertEqual(account.fill('sell', 52), 182)
+        account.fill('buy', 42)
+        self.assertEqual((account.cash, account.shares), (9804, 202))
+
+    def test_invalid_numeric_input_is_recoverable(self):
+        self.assertRaises(ValueError, Account, baseline=None)
+        self.assertRaises(ValueError, Account, multiplier=None)
+        a = Account()
+        for bad in (None, '', 'oops', True, 'Infinity', 'NaN', '1e1000000', '1e-1000000'):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                a.start_day(50, bad)
+        a.start_day(50, 4)
+        self.assertRaises(ValueError, a.fill, 'sell', 'bad')
+        self.assertEqual(a.fill('sell', 52), 182)
 
     def test_between_sessions(self):
         a = Account()

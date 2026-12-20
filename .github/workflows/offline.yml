@@ -1,0 +1,53 @@
+name: SOXL offline checks
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Offline tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check tracked files and source hashes
+        shell: bash
+        run: |
+          shopt -s nocasematch
+          git ls-files -z | while IFS= read -r -d '' path; do
+            case "${path##*/}" in
+              *.csv|*.zip|*.bundle|results.txt|.env*|*.pem|*.key)
+                echo "::error::Remove private data, archives, results or key files from the change."
+                exit 1
+                ;;
+            esac
+          done
+          sha256sum audit.py cpt.py replay.py sensitivity.py test_cpt.py test_replay.py | diff -u hashes.txt -
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Run tests with synthetic inputs
+        run: python -B -m unittest discover -v
+
+      - name: Repeat tests with assertions disabled
+        run: python -B -O -m unittest discover -q
+
+      - name: Verify the example ledger, decline and recovery
+        run: python -B audit.py
