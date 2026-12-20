@@ -15,6 +15,16 @@ The tests use synthetic bars. The audit verifies the six Python files against `h
 
 The engine keeps the equilibrium and trade budget as fractions until sizing. When a tick size is supplied, it rounds each limit to the nearest tick with ties up. Without a tick, a repeating limit is expressed to 28 significant digits, rounded down for a buy or up for a sale. Positions below 30 shares use millionths of a share. Positions of 30 shares or more use whole shares. Sizing reserves one full share. Overlapping limits and partial fills that would round the remaining quantity are rejected.
 
+## Automatic checks
+
+GitHub Actions runs on pull requests targeting `main` and pushes to `main`. It checks tracked filenames and source hashes, runs the tests with and without Python assertions, and verifies the example ledger and stress cases on Python 3.11 and 3.14. The tests use synthetic data. Keep local inputs and results out of Git before pushing. The filename check runs after upload and cannot prevent disclosure.
+
+After an intentional change to a checked Python file, review the diff and refresh the manifest from the repository root. Review the changed hashes alongside the source before committing.
+
+    sha256sum audit.py cpt.py replay.py sensitivity.py test_cpt.py test_replay.py > hashes.txt
+    python -m unittest discover -v
+    python audit.py
+
 ## Optional historical replay
 
 Supply your own authorized, split-adjusted daily SOXL data in bars.csv. Keep it local. Use the header date,open,high,low,close with YYYY-MM-DD dates, ascending, one session per row, at least 15 sessions and positive prices. Include data through 2026 to run every start-year scenario. No market dataset is distributed.

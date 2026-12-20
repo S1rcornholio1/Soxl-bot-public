@@ -27,11 +27,15 @@ jobs:
       - name: Check tracked files and source hashes
         shell: bash
         run: |
-          restricted=$(git ls-files -- '*.csv' '*.zip' '*.bundle' 'results.txt' '.env*' '*.pem' '*.key')
-          if [[ -n "$restricted" ]]; then
-            echo "::error::Remove private data, archives, results or key files from the change."
-            exit 1
-          fi
+          shopt -s nocasematch
+          git ls-files -z | while IFS= read -r -d '' path; do
+            case "${path##*/}" in
+              *.csv|*.zip|*.bundle|results.txt|.env*|*.pem|*.key)
+                echo "::error::Remove private data, archives, results or key files from the change."
+                exit 1
+                ;;
+            esac
+          done
           sha256sum audit.py cpt.py replay.py sensitivity.py test_cpt.py test_replay.py | diff -u hashes.txt -
 
       - name: Set up Python
